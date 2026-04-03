@@ -357,17 +357,29 @@ async def run_beam_rollout(
 def _extract_product_description(example: dict) -> str:
     """Extract the product description from a buffer example.
 
-    The example's ``prompt`` field is a list of chat messages.  We pull the
-    product description from the first ``user`` message content.
+    Prefer structured fields from ``info`` because HTSClassificationEnv stores
+    the raw product text there. Falling back to the rendered user prompt would
+    otherwise pass the full chapter list / task instructions into
+    ``HTSAgent.classify_beam()``, effectively double-wrapping the prompt.
     """
+    info = example.get("info", {})
+    if isinstance(info, dict):
+        for key in ("product_description", "short_product_description", "description"):
+            value = info.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+
     prompt = example.get("prompt", [])
     if isinstance(prompt, list):
         for msg in prompt:
             role = msg.get("role", "") if isinstance(msg, dict) else getattr(msg, "role", "")
             content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
             if role == "user" and content:
-                return content if isinstance(content, str) else str(content)
-    info = example.get("info", {})
-    if isinstance(info, dict):
-        return info.get("product_description", "") or info.get("description", "")
+                if isinstance(content, str):
+                    marker = "Product: "
+                    if marker in content:
+                        after_marker = content.split(marker, 1)[1]
+                        return after_marker.split("\n\n", 1)[0].strip()
+                    return content
+                return str(content)
     return str(info) if info else ""

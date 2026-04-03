@@ -232,7 +232,16 @@ class Scheduler:
 
     @property
     def inflight_sample_count(self) -> int:
-        return self.inflight_rollout_count + sum(g.rollouts_to_schedule for g in self.groups.values())
+        if self.rollout_mode != "beam":
+            return self.inflight_rollout_count + sum(g.rollouts_to_schedule for g in self.groups.values())
+
+        # In beam mode, one in-flight task produces ``rollouts_per_example``
+        # samples at once, so capacity and metrics should count samples rather
+        # than asyncio tasks.
+        beam_group_ids = {
+            info.group_id for info in self.inflight_requests.values() if info.group_id is not None
+        }
+        return len(beam_group_ids) * self.rollouts_per_example
 
     async def _schedule_beam_group(self, example: dict) -> int:
         """Schedule a beam-search group that produces all rollouts in one task."""
@@ -266,9 +275,12 @@ class Scheduler:
         return group_id
 
     async def _schedule_next_request(self) -> bool:
-        remaining_capacity = self.max_inflight_rollouts - self.inflight_rollout_count
+        capacity_counter = self.inflight_sample_count if self.rollout_mode == "beam" else self.inflight_rollout_count
+        remaining_capacity = self.max_inflight_rollouts - capacity_counter
 
         if remaining_capacity <= 0:
+            return False
+        if self.rollout_mode == "beam" and remaining_capacity < self.rollouts_per_example:
             return False
 
         if self.rollout_mode == "beam":
