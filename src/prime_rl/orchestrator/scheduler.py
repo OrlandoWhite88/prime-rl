@@ -10,6 +10,7 @@ import verifiers as vf
 from aiolimiter import AsyncLimiter
 
 from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.orchestrator.beam_rollout import create_beam_agent, run_beam_rollout
 from prime_rl.orchestrator.buffer import Buffer
 from prime_rl.orchestrator.utils import get_sampling_args
 from prime_rl.orchestrator.vf_utils import get_seq_len, run_rollout
@@ -92,6 +93,17 @@ class Scheduler:
         self.sampling_args = get_sampling_args(config.sampling, temperature=initial_temp, is_vllm=is_vllm)
         self.model_name = self.config.model.name
         self.json_logging = config.log.json_logging
+        self.rollout_mode = config.rollout_mode
+
+        # Beam rollout agent (initialised lazily when rollout_mode='beam')
+        self.beam_agent = None
+        self.beam_config = config.beam
+        if self.rollout_mode == "beam" and self.beam_config is not None:
+            self.beam_agent = create_beam_agent(self.beam_config)
+            self.logger.info(
+                f"Beam rollout mode enabled: width={self.beam_config.beam_width}, "
+                f"branch_factor={self.beam_config.branch_factor}"
+            )
 
         # Inference pool - used for admin operations (adapter sync) and metrics
         self.inference_pool = inference_pool
@@ -222,11 +234,51 @@ class Scheduler:
     def inflight_sample_count(self) -> int:
         return self.inflight_rollout_count + sum(g.rollouts_to_schedule for g in self.groups.values())
 
+    async def _schedule_beam_group(self, example: dict) -> int:
+        """Schedule a beam-search group that produces all rollouts in one task."""
+        group_id = self.next_group_id
+        self.next_group_id += 1
+        self.groups[group_id] = GroupState(example=example, rollouts_to_schedule=0)
+
+        client_config = await self._select_least_loaded_client()
+        if group_id not in self.groups:
+            return group_id
+
+        beam_task = asyncio.create_task(
+            run_beam_rollout(
+                agent=self.beam_agent,
+                client=client_config,
+                model_name=self.model_name,
+                example=example,
+                beam_width=self.beam_config.beam_width,
+                branch_factor=self.beam_config.branch_factor,
+                temperature=self.beam_config.temperature,
+                judge_temperature=self.beam_config.judge_temperature,
+                sampling_args=self.sampling_args,
+            )
+        )
+        self.inflight_requests[beam_task] = InflightRolloutInfo(
+            off_policy_steps=0,
+            client_config=client_config,
+            task=example["task"],
+            group_id=group_id,
+        )
+        return group_id
+
     async def _schedule_next_request(self) -> bool:
         remaining_capacity = self.max_inflight_rollouts - self.inflight_rollout_count
 
         if remaining_capacity <= 0:
             return False
+
+        if self.rollout_mode == "beam":
+            for group_id, group in self.groups.items():
+                if group.rollouts_to_schedule > 0:
+                    await self.schedule_rollout(group_id=group_id)
+                    return True
+            example = self.buffer.sample_examples(n=1)[0]
+            await self._schedule_beam_group(example)
+            return True
 
         for group_id, group in self.groups.items():
             if group.rollouts_to_schedule > 0:
@@ -412,35 +464,54 @@ class Scheduler:
                     group = self.groups.get(group_id)
                     if group is None:
                         continue
-                    rollout = finished_task.result()
 
+                    task_result = finished_task.result()
                     task = rollout_info.task
-                    self.total_rollouts_by_task[task] += 1
-                    should_reschedule = False
-                    if len(rollout["trajectory"]) == 0:
-                        self.empty_rollouts_by_task[task] += 1
-                        should_reschedule = True
-                        self.logger.warning(
-                            f"Empty trajectory in group {group_id} ({task}), re-scheduling "
-                            f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete)"
-                        )
-                    if rollout["error"] is not None:
-                        self.errored_rollouts_by_task[task] += 1
-                        should_reschedule = True
-                        self.logger.warning(
-                            f"Rollout error in group {group_id} ({task}), re-scheduling "
-                            f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete): "
-                            f"{rollout['error']['error_chain_repr']}"
-                        )
-                    if should_reschedule:
-                        group.rollouts_to_schedule += 1
-                        continue
 
-                    group.completed_rollouts.append(rollout)
-                    if len(group.completed_rollouts) < self.rollouts_per_example:
-                        continue
-                    completed_rollouts = self.groups.pop(group_id).completed_rollouts
-                    completed_rollouts = await self._score_group_if_deferred(completed_rollouts)
+                    # Beam tasks return a list; standard tasks return a single RolloutOutput
+                    if self.rollout_mode == "beam" and isinstance(task_result, list):
+                        beam_rollouts: list[vf.RolloutOutput] = task_result
+                        self.total_rollouts_by_task[task] += len(beam_rollouts)
+                        valid = [r for r in beam_rollouts if r.get("trajectory") and r.get("error") is None]
+                        if not valid:
+                            self.empty_rollouts_by_task[task] += len(beam_rollouts)
+                            self.logger.warning(
+                                f"Beam group {group_id} ({task}) produced no valid rollouts, "
+                                f"re-scheduling"
+                            )
+                            self.groups.pop(group_id, None)
+                            continue
+                        completed_rollouts = valid[:self.rollouts_per_example]
+                        self.groups.pop(group_id, None)
+                        completed_rollouts = await self._score_group_if_deferred(completed_rollouts)
+                    else:
+                        rollout = task_result
+                        self.total_rollouts_by_task[task] += 1
+                        should_reschedule = False
+                        if len(rollout["trajectory"]) == 0:
+                            self.empty_rollouts_by_task[task] += 1
+                            should_reschedule = True
+                            self.logger.warning(
+                                f"Empty trajectory in group {group_id} ({task}), re-scheduling "
+                                f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete)"
+                            )
+                        if rollout["error"] is not None:
+                            self.errored_rollouts_by_task[task] += 1
+                            should_reschedule = True
+                            self.logger.warning(
+                                f"Rollout error in group {group_id} ({task}), re-scheduling "
+                                f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete): "
+                                f"{rollout['error']['error_chain_repr']}"
+                            )
+                        if should_reschedule:
+                            group.rollouts_to_schedule += 1
+                            continue
+
+                        group.completed_rollouts.append(rollout)
+                        if len(group.completed_rollouts) < self.rollouts_per_example:
+                            continue
+                        completed_rollouts = self.groups.pop(group_id).completed_rollouts
+                        completed_rollouts = await self._score_group_if_deferred(completed_rollouts)
                 except asyncio.CancelledError:
                     if group_id is not None:
                         await self.drop_group(group_id)

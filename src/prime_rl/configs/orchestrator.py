@@ -689,6 +689,52 @@ class TeacherModelConfig(BaseConfig):
     ] = ModelConfig()
 
 
+class BeamRolloutConfig(BaseConfig):
+    """Configures beam-search rollout generation.
+
+    When rollout_mode='beam', the scheduler uses decision-level beam search
+    (forking at tool-call boundaries) instead of N independent samples.
+    This produces diverse trajectories for environments where standard
+    sampling converges to the same answer.
+    """
+
+    beam_width: Annotated[
+        int,
+        Field(ge=1, description="Max surviving beams after each judge prune step."),
+    ] = 3
+
+    branch_factor: Annotated[
+        int,
+        Field(ge=1, description="Top-K ranked picks to fork at each select_option."),
+    ] = 3
+
+    temperature: Annotated[
+        float,
+        Field(ge=0, description="Sampling temperature for beam rollout LLM calls."),
+    ] = 0.0
+
+    judge_temperature: Annotated[
+        float,
+        Field(ge=0, description="Temperature for the judge prune / final selection calls."),
+    ] = 0.0
+
+    agent_import_path: Annotated[
+        str,
+        Field(
+            description=(
+                "Dotted import path to a factory function that returns a beam agent instance. "
+                "Signature: def factory(**kwargs) -> agent.  The agent must implement "
+                "classify_beam(product_description, client, model, beam_width, ...) -> BeamResult."
+            ),
+        ),
+    ] = ""
+
+    agent_kwargs: Annotated[
+        dict[str, Any],
+        Field(description="Keyword arguments forwarded to the agent factory."),
+    ] = {}
+
+
 class TeacherRolloutModelConfig(BaseConfig):
     """Configures an external teacher model used to generate rollout text."""
 
@@ -907,6 +953,30 @@ class OrchestratorConfig(BaseConfig):
             description="Whether to use the token-in-token-out (TITO) client for training across all environments. WARNING: Only use this if your environment has a linear history and the chat template has the extension property (i.e. no tokens are ever removed or inserted by the chat template)"
         ),
     ] = True
+
+    rollout_mode: Annotated[
+        Literal["default", "beam"],
+        Field(
+            description=(
+                "Rollout generation strategy. 'default' dispatches N independent rollouts per example. "
+                "'beam' uses decision-level beam search to produce N diverse trajectories per example."
+            ),
+        ),
+    ] = "default"
+
+    beam: Annotated[
+        BeamRolloutConfig | None,
+        Field(description="Beam rollout configuration. Only used when rollout_mode='beam'."),
+    ] = None
+
+    @model_validator(mode="after")
+    def validate_beam_config(self):
+        if self.rollout_mode == "beam":
+            if self.beam is None:
+                self.beam = BeamRolloutConfig()
+            if not self.beam.agent_import_path:
+                raise ValueError("beam.agent_import_path is required when rollout_mode='beam'")
+        return self
 
     @model_validator(mode="after")
     def validate_unique_filter_types(self):
