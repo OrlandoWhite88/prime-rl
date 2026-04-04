@@ -144,17 +144,27 @@ def _compute_beam_reward(
 
     The agent's navigator is used to build the gold trace for prefix matching.
     """
+    logger = get_logger()
+
     gold_code = example.get("answer", "")
     if not gold_code:
         info = example.get("info", {})
         if isinstance(info, dict):
-            gold_code = info.get("gold_code", "") or info.get("answer", "")
+            gold_code = info.get("gold_code", "") or info.get("hts_code", "") or info.get("answer", "")
         elif isinstance(info, str):
             try:
                 info_d = json.loads(info)
-                gold_code = info_d.get("gold_code", "")
+                gold_code = info_d.get("gold_code", "") or info_d.get("hts_code", "")
             except (json.JSONDecodeError, TypeError):
                 gold_code = ""
+
+    if not gold_code:
+        logger.warning(
+            f"Beam reward: no gold_code found. example keys={list(example.keys())}, "
+            f"answer={example.get('answer', '<MISSING>')!r}, "
+            f"info type={type(example.get('info')).__name__}"
+        )
+        return 0.0, {"prefix_reward": 0.0, "exact_match_reward": 0.0, "reward": 0.0}
 
     state = beam_result.state if hasattr(beam_result, "state") else None
     final_code = ""
@@ -167,29 +177,50 @@ def _compute_beam_reward(
     elif hasattr(beam_result, "trace"):
         pred_trace = beam_result.trace or []
 
+    if not final_code and not pred_trace:
+        logger.warning(
+            f"Beam reward: beam_result has no final_code and no pred_trace. "
+            f"state={state is not None}, has_code={hasattr(beam_result, 'code')}"
+        )
+
     prefix_score = 0.0
     exact_score = 0.0
 
-    if gold_code and agent is not None and hasattr(agent, "navigator"):
-        try:
-            from hts_support import build_gold_trace, compute_leaf_reward, compute_exact_match_reward, normalize_code
-        except ImportError:
-            try:
-                from environments.hts_classification.hts_support import (
-                    build_gold_trace, compute_leaf_reward, compute_exact_match_reward, normalize_code,
-                )
-            except ImportError:
-                build_gold_trace = None
-                compute_leaf_reward = None
-                compute_exact_match_reward = None
-                normalize_code = None
+    has_navigator = agent is not None and hasattr(agent, "navigator")
+    if not has_navigator:
+        logger.warning("Beam reward: agent has no navigator, cannot compute reward")
+        return 0.0, {"prefix_reward": 0.0, "exact_match_reward": 0.0, "reward": 0.0}
 
-        if build_gold_trace is not None:
-            gold_trace = build_gold_trace(gold_code, agent.navigator)
-            prefix_score = compute_leaf_reward(pred_trace, gold_trace)
-            exact_score = compute_exact_match_reward(final_code, gold_code)
+    try:
+        from hts_support import build_gold_trace, compute_leaf_reward, compute_exact_match_reward, normalize_code
+    except Exception:
+        try:
+            from environments.hts_classification.hts_support import (
+                build_gold_trace, compute_leaf_reward, compute_exact_match_reward, normalize_code,
+            )
+        except Exception:
+            logger.error("Beam reward: failed to import hts_support scoring functions")
+            return 0.0, {"prefix_reward": 0.0, "exact_match_reward": 0.0, "reward": 0.0}
+
+    try:
+        gold_trace = build_gold_trace(gold_code, agent.navigator)
+        prefix_score = compute_leaf_reward(pred_trace, gold_trace)
+        exact_score = compute_exact_match_reward(final_code, gold_code)
+    except Exception:
+        logger.exception(
+            f"Beam reward: scoring raised exception. gold={gold_code!r}, "
+            f"final={final_code!r}, pred_trace_len={len(pred_trace)}"
+        )
+        return 0.0, {"prefix_reward": 0.0, "exact_match_reward": 0.0, "reward": 0.0}
 
     reward = prefix_weight * prefix_score + exact_weight * exact_score
+
+    logger.info(
+        f"Beam reward: gold={gold_code}, final={final_code}, "
+        f"pred_trace_len={len(pred_trace)}, gold_trace_len={len(gold_trace)}, "
+        f"prefix={prefix_score:.4f}, exact={exact_score:.1f}, reward={reward:.4f}"
+    )
+
     metrics = {
         "prefix_reward": prefix_score,
         "exact_match_reward": exact_score,
@@ -325,6 +356,13 @@ async def run_beam_rollout(
             f"Method: {beam_result.method}. Returning winner only."
         )
         all_results = [beam_result.winner]
+
+    logger.info(
+        f"Beam scoring: example_id={example.get('example_id')}, "
+        f"example_keys={sorted(example.keys())}, "
+        f"answer={example.get('answer', '<MISSING>')!r:.80}, "
+        f"num_results={len(all_results)}"
+    )
 
     rollouts: list[vf.RolloutOutput] = []
     for result in all_results:
