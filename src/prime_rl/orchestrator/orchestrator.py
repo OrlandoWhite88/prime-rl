@@ -192,6 +192,10 @@ async def orchestrate(config: OrchestratorConfig):
         env_cfg.extra_env_kwargs["score_rollouts"] = (
             verification_enabled and train_env_name not in train_env_deferred_group_scoring_tasks
         )
+        if config.rollout_strategy.type == "custom":
+            env_cfg.extra_env_kwargs["prime_rollout_strategy"] = config.rollout_strategy.model_dump(
+                exclude_none=True, mode="python"
+            )
     if not verification_enabled:
         logger.info("Verification disabled; all training envs will skip scoring.")
     elif train_env_deferred_group_scoring_tasks:
@@ -200,6 +204,8 @@ async def orchestrate(config: OrchestratorConfig):
             f"Deferred group scoring enabled for training tasks: {deferred_tasks}. "
             "Rollouts run individually and are scored once each group completes."
         )
+    if config.rollout_strategy.type == "custom":
+        logger.info(f"Using custom rollout strategy {config.rollout_strategy.import_path} for training rollouts")
 
     train_env_addresses = []
     env_processes: list[mp.Process] = []
@@ -603,6 +609,9 @@ async def orchestrate(config: OrchestratorConfig):
         rollout_samples_per_rollout: list[int] = []
         num_prefill_tokens = 0
         num_decode_tokens = 0
+        num_capped_samples = 0
+        num_zero_completion_after_cap = 0
+        max_total_tokens = 0
         for rollout, advantage, samples in zip(train_rollouts, advantages, results):
             rollout_prefill_tokens = 0
             rollout_decode_tokens = 0
@@ -611,6 +620,12 @@ async def orchestrate(config: OrchestratorConfig):
                 for sample in samples:
                     sample.advantage = advantage
                     sample.reward = rollout["reward"]
+                    total_tokens = len(sample.prompt_ids) + len(sample.completion_ids)
+                    max_total_tokens = max(max_total_tokens, total_tokens)
+                    if total_tokens > config.seq_len:
+                        num_capped_samples += 1
+                    if len(sample.prompt_ids) >= config.seq_len and len(sample.completion_ids) > 0:
+                        num_zero_completion_after_cap += 1
                     sample_decode_tokens = sum(sample.completion_mask)
                     sample_prefill_tokens = len(sample.prompt_ids) + len(sample.completion_mask) - sample_decode_tokens
                     rollout_decode_tokens += sample_decode_tokens
@@ -628,6 +643,13 @@ async def orchestrate(config: OrchestratorConfig):
             f"Converted {len(train_rollouts)} rollouts ({num_unique_examples} unique examples) "
             f"to {len(train_examples)} training examples"
         )
+        if num_capped_samples > 0:
+            logger.warning(
+                "Training samples exceed seq_len before packing: "
+                f"{num_capped_samples}/{len(train_examples)} samples over cap "
+                f"(seq_len={config.seq_len}, max_total_tokens={max_total_tokens}, "
+                f"prompt_only_drop_risk={num_zero_completion_after_cap})"
+            )
 
         # Compute teacher logprobs if teacher model is configured
         teacher_logprobs_time = 0

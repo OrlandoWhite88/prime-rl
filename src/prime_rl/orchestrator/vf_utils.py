@@ -7,14 +7,20 @@ from itertools import cycle
 from typing import Any
 
 import verifiers as vf
-from verifiers.serve import EnvClient, ZMQEnvClient, ZMQEnvServer
+from verifiers.serve import EnvClient, ZMQEnvClient
 from verifiers.utils.serve_utils import get_free_port
 
+from prime_rl.orchestrator.rollout_strategy import (
+    apply_verifiers_rollout_strategy_patch,
+    run_server_with_rollout_strategy_patch,
+)
 from prime_rl.utils.logger import InterceptHandler, ProgressTracker, get_logger
 
 DEFAULT_RETRIES = 0
 REQUIRED_STATE_COLUMNS = ["trajectory", "sampling_args"]
 DEFAULT_STATE_COLUMNS = []
+
+apply_verifiers_rollout_strategy_patch()
 
 
 WORKERS_PER_CONCURRENCY = 256
@@ -53,7 +59,7 @@ def spawn_env_server(
     # the parent process, which has caused hangs when multiple env server
     # subprocesses share the same fds.
     process = mp.get_context("spawn").Process(
-        target=ZMQEnvServer.run_server,
+        target=run_server_with_rollout_strategy_patch,
         args=(
             env_id,
             env_args,

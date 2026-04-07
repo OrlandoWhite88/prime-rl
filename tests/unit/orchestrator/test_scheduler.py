@@ -14,7 +14,11 @@ def make_scheduler() -> Scheduler:
     scheduler.step = 9
     scheduler.ckpt_step = 7
     scheduler.config = SimpleNamespace(output_dir=Path("/tmp/prime-rl-test"))
+    scheduler.use_group_rollout_strategy = False
+    scheduler.max_inflight_group_tasks = 1
+    scheduler.rollouts_per_example = 1
     scheduler.logger = MagicMock()
+    scheduler.env = MagicMock()
     scheduler.checkpoint_ready = asyncio.Event()
     scheduler.checkpoint_ready.set()
     scheduler.lora_name = None
@@ -23,6 +27,7 @@ def make_scheduler() -> Scheduler:
     scheduler.wait_for_ckpt_time = 0
     scheduler.inflight_requests = {}
     scheduler.groups = {}
+    scheduler.next_group_id = 0
     scheduler.max_off_policy_steps = 1
     scheduler.cancelled_rollouts_count = 0
     scheduler.policy_update_lock = asyncio.Lock()
@@ -30,6 +35,40 @@ def make_scheduler() -> Scheduler:
     scheduler.update_policy_task = None
     scheduler.enable_policy_updates = True
     return scheduler
+
+
+def test_schedule_next_request_uses_group_mode():
+    async def run() -> None:
+        scheduler = make_scheduler()
+        scheduler.use_group_rollout_strategy = True
+        scheduler.rollouts_per_example = 4
+        scheduler.max_inflight_rollouts = 8
+        scheduler.max_inflight_group_tasks = 2
+        scheduler.rate_limiter = None
+        scheduler.buffer = SimpleNamespace(sample_examples=lambda n: [{"task": "test", "example_id": 3}])
+        client = SimpleNamespace(api_base_url="http://test", extra_headers={})
+        scheduler._select_least_loaded_client = AsyncMock(return_value=client)
+        scheduler.max_retries_by_task = {"test": 0}
+        scheduler.sampling_args = {}
+
+        group_result = [{"task": "test", "trajectory": [{"tokens": None}], "error": None}] * 4
+        with (
+            patch("prime_rl.orchestrator.scheduler.run_group", new=AsyncMock(return_value=group_result)) as run_group_mock,
+            patch("prime_rl.orchestrator.scheduler.run_rollout", new=AsyncMock()) as run_rollout_mock,
+        ):
+            scheduled = await scheduler._schedule_next_request()
+            assert scheduled is True
+            assert len(scheduler.groups) == 1
+            assert len(scheduler.inflight_requests) == 1
+
+            (task,) = tuple(scheduler.inflight_requests.keys())
+            await task
+
+            run_group_mock.assert_awaited_once()
+            assert run_group_mock.await_args.kwargs["rollouts_per_example"] == 4
+            run_rollout_mock.assert_not_awaited()
+
+    asyncio.run(run())
 
 
 def test_update_off_policy_does_not_increment_interleaved_on_policy_tasks():

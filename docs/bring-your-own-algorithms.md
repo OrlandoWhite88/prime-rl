@@ -123,12 +123,125 @@ kwargs = { eps = 1e-8 }
 
 ---
 
+## 3. Custom Rollout Strategies
+
+Rollout strategies are computed **per-example group** inside the training env worker. This is the hook to use when you want custom vLLM-side search such as beam search, best-of-N, or any other strategy that owns the full rollout loop.
+
+The strategy must return exactly `rollouts_per_example` completed `vf.State` objects for each input example. Prime-RL will then score, clean up, and serialize those states as usual.
+
+### Interface
+
+```python
+import verifiers as vf
+from prime_rl.orchestrator.rollout_strategy import RolloutStrategyContext
+
+async def my_rollout_strategy(
+    context: RolloutStrategyContext,
+    **kwargs,
+) -> list[vf.State]:
+    ...
+```
+
+### Key Helpers
+
+- `context.rollouts_per_example`: required number of final rollouts to return
+- `context.group_inputs`: repeated rollout inputs for the current example
+- `context.init_state(...)`: initialize a fresh rollout state
+- `context.clone_state(...)`: branch an existing state for beam/search-style expansion
+- `context.get_prompt_messages(...)`: render the next prompt for a state
+- `context.get_model_response(...)`: request one parsed model response
+- `context.get_native_response(...)`: request the raw provider response
+- `context.response_from_native(...)` / `context.responses_from_native(...)`: split a native multi-choice response into `vf.Response` objects
+- `context.add_model_response(...)` / `context.add_native_response(...)`: append a model step to the state
+- `context.is_completed(...)`: ask the env whether the rollout is done
+- `context.render_completion(...)`: finalize `state["completion"]`
+- `context.merge_sampling_args(...)`: override request-time sampling args while preserving the base `extra_body`
+- `context.default_rollout(...)` / `context.default_group(...)`: fall back to the built-in sampling behavior
+
+### Example: Beam Search Skeleton
+
+```python
+import verifiers as vf
+from prime_rl.orchestrator.rollout_strategy import RolloutStrategyContext
+
+
+async def beam_search_strategy(
+    context: RolloutStrategyContext,
+    beam_width: int = 4,
+) -> list[vf.State]:
+    rollout_input = context.group_inputs[0]
+    root_state = await context.init_state(rollout_input)
+    prompt_messages = await context.get_prompt_messages(root_state)
+
+    native_response = await context.get_native_response(
+        prompt_messages,
+        sampling_args=context.merge_sampling_args(
+            n=beam_width,
+            extra_body={
+                "use_beam_search": True,
+                "best_of": beam_width,
+            },
+        ),
+        state=root_state,
+    )
+
+    states = []
+    for choice_idx in range(context.rollouts_per_example):
+        state = context.clone_state(root_state)
+        await context.add_native_response(
+            state,
+            prompt_messages,
+            native_response,
+            choice_idx=choice_idx,
+        )
+        assert await context.is_completed(state)
+        await context.render_completion(state)
+        states.append(state)
+
+    return states
+```
+
+### Configuration
+
+```toml
+[rollout_strategy]
+type = "custom"
+import_path = "my_module.beam_search_strategy"
+kwargs = { beam_width = 4 }
+```
+
+### Constraints
+
+- Custom rollout strategies are currently wired into **training** rollouts
+- Training env servers must be **locally spawned**; custom strategies are rejected when `env.address` is set
+- Your strategy function must be importable in the env worker process (for example via the installed package or `PYTHONPATH`)
+- v1 keeps a fixed group size: return exactly `rollouts_per_example` final states
+
+### Agent-Style Integration
+
+If you already have a beam/agent stack outside Prime-RL, keep the ownership split like this:
+
+- The **environment** remains the source of truth for rollout state, tool execution, completion, and rewards
+- The **strategy** owns branching policy: when to fork, how many candidates to keep, how to judge/prune, and when the group is done
+- Helper objects such as an external agent or ranking/judge module should be constructed by the strategy inside the env worker
+
+This is the recommended way to adapt agentic beam search code:
+
+1. Use the strategy entry point as the only Prime-RL integration surface.
+2. Reuse the environment's tool/state machine through `RolloutStrategyContext`.
+3. Move search policy from the external agent into the strategy layer instead of duplicating environment state transitions.
+
+If you need to resolve legacy import strings such as `beam_agent_factory:create_beam_agent`, use `resolve_import_path(...)` from [rollout_strategy.py](/root/prime-rl-custom-rollouts/src/prime_rl/orchestrator/rollout_strategy.py).
+
+---
+
 ## Default Implementations
 
 If no custom function is specified:
 
 - **Loss**: Uses `default_loss_fn` (masked importance sampling with KL against the inference policy, and optional masking strategies)
 - **Advantage**: Uses `default_advantage_fn` (reward minus per-example baseline, a.k.a. DR-GRPO without std normalization)
+- **Rollouts**: Uses the default one-request-per-rollout sampling path
 
 See `LossConfig` and `AdvantageConfig` for available parameters.
 

@@ -12,7 +12,7 @@ from aiolimiter import AsyncLimiter
 from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.buffer import Buffer
 from prime_rl.orchestrator.utils import get_sampling_args
-from prime_rl.orchestrator.vf_utils import get_seq_len, run_rollout
+from prime_rl.orchestrator.vf_utils import get_seq_len, run_group, run_rollout
 from prime_rl.utils.async_utils import safe_cancel, safe_cancel_all
 from prime_rl.utils.client import InferencePool
 from prime_rl.utils.logger import ProgressTracker, get_logger
@@ -82,6 +82,9 @@ class Scheduler:
         self.token_batch_size = config.token_batch_size
         self.rollouts_per_example = config.rollouts_per_example
         self.max_inflight_rollouts = max_inflight_rollouts
+        rollout_strategy_type = getattr(getattr(config, "rollout_strategy", None), "type", "default")
+        self.use_group_rollout_strategy = rollout_strategy_type == "custom"
+        self.max_inflight_group_tasks = max(1, self.max_inflight_rollouts // self.rollouts_per_example)
         self.max_async_level = max_async_level
         self.max_off_policy_steps = max_off_policy_steps
         self.strict_async_level = strict_async_level
@@ -150,7 +153,10 @@ class Scheduler:
 
     async def cancel_inflight_rollouts(self):
         """Cancel all in-flight rollout requests."""
-        count = len(self.inflight_requests)
+        count = sum(
+            self.rollouts_per_example if self.use_group_rollout_strategy and info.group_id is not None else 1
+            for info in self.inflight_requests.values()
+        )
         await safe_cancel_all(list(self.inflight_requests))
         self.inflight_requests.clear()
         self.groups.clear()
@@ -176,14 +182,16 @@ class Scheduler:
     async def drop_group(self, group_id: int) -> int:
         """Drop a group and cancel any remaining in-flight rollouts for it."""
         tasks_to_cancel = []
+        cancelled_rollouts = 0
         for task, info in list(self.inflight_requests.items()):
             if info.group_id != group_id:
                 continue
             self.inflight_requests.pop(task, None)
             tasks_to_cancel.append(task)
+            cancelled_rollouts += self.rollouts_per_example if self.use_group_rollout_strategy else 1
         self.groups.pop(group_id, None)
         await safe_cancel_all(tasks_to_cancel)
-        return len(tasks_to_cancel)
+        return cancelled_rollouts
 
     async def schedule_rollout(self, group_id: int):
         """Asynchronously schedules a rollout request."""
@@ -214,19 +222,65 @@ class Scheduler:
             off_policy_steps=0, client_config=client_config, task=group.example["task"], group_id=group_id
         )
 
+    async def schedule_group(self, group_id: int):
+        """Asynchronously schedules a full-group rollout request."""
+        if self.rate_limiter:
+            await self.rate_limiter.acquire()
+        group = self.groups.get(group_id)
+        if group is None:
+            return
+        if group.pinned_client is not None:
+            client_config = group.pinned_client
+        else:
+            client_config = await self._select_least_loaded_client()
+            if group_id not in self.groups:
+                return
+            group.pinned_client = client_config
+        run_group_task = asyncio.create_task(
+            run_group(
+                env=self.env,
+                client=client_config,
+                example=group.example,
+                model_name=self.model_name,
+                rollouts_per_example=self.rollouts_per_example,
+                sampling_args=self.sampling_args,
+                max_retries=self.max_retries_by_task.get(group.example["task"], 0),
+            )
+        )
+        self.inflight_requests[run_group_task] = InflightRolloutInfo(
+            off_policy_steps=0, client_config=client_config, task=group.example["task"], group_id=group_id
+        )
+
     @property
     def inflight_rollout_count(self) -> int:
         return len(self.inflight_requests)
 
     @property
     def inflight_sample_count(self) -> int:
+        if getattr(self, "use_group_rollout_strategy", False):
+            return len(self.groups) * self.rollouts_per_example
         return self.inflight_rollout_count + sum(g.rollouts_to_schedule for g in self.groups.values())
 
+    @property
+    def inflight_group_count(self) -> int:
+        return len(self.groups)
+
     async def _schedule_next_request(self) -> bool:
-        remaining_capacity = self.max_inflight_rollouts - self.inflight_rollout_count
+        if self.use_group_rollout_strategy:
+            remaining_capacity = self.max_inflight_group_tasks - self.inflight_group_count
+        else:
+            remaining_capacity = self.max_inflight_rollouts - self.inflight_rollout_count
 
         if remaining_capacity <= 0:
             return False
+
+        if self.use_group_rollout_strategy:
+            example = self.buffer.sample_examples(n=1)[0]
+            group_id = self.next_group_id
+            self.next_group_id += 1
+            self.groups[group_id] = GroupState(example=example, rollouts_to_schedule=0)
+            await self.schedule_group(group_id=group_id)
+            return True
 
         for group_id, group in self.groups.items():
             if group.rollouts_to_schedule > 0:
@@ -412,34 +466,61 @@ class Scheduler:
                     group = self.groups.get(group_id)
                     if group is None:
                         continue
-                    rollout = finished_task.result()
-
                     task = rollout_info.task
-                    self.total_rollouts_by_task[task] += 1
-                    should_reschedule = False
-                    if len(rollout["trajectory"]) == 0:
-                        self.empty_rollouts_by_task[task] += 1
-                        should_reschedule = True
-                        self.logger.warning(
-                            f"Empty trajectory in group {group_id} ({task}), re-scheduling "
-                            f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete)"
-                        )
-                    if rollout["error"] is not None:
-                        self.errored_rollouts_by_task[task] += 1
-                        should_reschedule = True
-                        self.logger.warning(
-                            f"Rollout error in group {group_id} ({task}), re-scheduling "
-                            f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete): "
-                            f"{rollout['error']['error_chain_repr']}"
-                        )
-                    if should_reschedule:
-                        group.rollouts_to_schedule += 1
-                        continue
+                    if self.use_group_rollout_strategy:
+                        completed_rollouts = finished_task.result()
+                        self.total_rollouts_by_task[task] += len(completed_rollouts)
+                        if len(completed_rollouts) != self.rollouts_per_example:
+                            self.logger.warning(
+                                f"Custom rollout strategy for group {group_id} ({task}) returned "
+                                f"{len(completed_rollouts)} rollout(s), expected {self.rollouts_per_example}. "
+                                "Re-scheduling the whole group."
+                            )
+                            await self.schedule_group(group_id=group_id)
+                            continue
+                        num_empty = sum(1 for rollout in completed_rollouts if len(rollout["trajectory"]) == 0)
+                        num_errored = sum(1 for rollout in completed_rollouts if rollout["error"] is not None)
+                        if num_empty:
+                            self.empty_rollouts_by_task[task] += num_empty
+                        if num_errored:
+                            self.errored_rollouts_by_task[task] += num_errored
+                        if num_empty or num_errored:
+                            self.logger.warning(
+                                f"Custom rollout strategy for group {group_id} ({task}) returned "
+                                f"{num_empty} empty and {num_errored} errored rollout(s). "
+                                "Re-scheduling the whole group."
+                            )
+                            await self.schedule_group(group_id=group_id)
+                            continue
+                        self.groups.pop(group_id, None)
+                    else:
+                        rollout = finished_task.result()
 
-                    group.completed_rollouts.append(rollout)
-                    if len(group.completed_rollouts) < self.rollouts_per_example:
-                        continue
-                    completed_rollouts = self.groups.pop(group_id).completed_rollouts
+                        self.total_rollouts_by_task[task] += 1
+                        should_reschedule = False
+                        if len(rollout["trajectory"]) == 0:
+                            self.empty_rollouts_by_task[task] += 1
+                            should_reschedule = True
+                            self.logger.warning(
+                                f"Empty trajectory in group {group_id} ({task}), re-scheduling "
+                                f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete)"
+                            )
+                        if rollout["error"] is not None:
+                            self.errored_rollouts_by_task[task] += 1
+                            should_reschedule = True
+                            self.logger.warning(
+                                f"Rollout error in group {group_id} ({task}), re-scheduling "
+                                f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete): "
+                                f"{rollout['error']['error_chain_repr']}"
+                            )
+                        if should_reschedule:
+                            group.rollouts_to_schedule += 1
+                            continue
+
+                        group.completed_rollouts.append(rollout)
+                        if len(group.completed_rollouts) < self.rollouts_per_example:
+                            continue
+                        completed_rollouts = self.groups.pop(group_id).completed_rollouts
                     completed_rollouts = await self._score_group_if_deferred(completed_rollouts)
                 except asyncio.CancelledError:
                     if group_id is not None:
@@ -447,12 +528,31 @@ class Scheduler:
                     continue
                 except Exception as e:
                     self.logger.warning(f"Rollout failed: {e}")
-                    if group_id is not None:
+                    if self.use_group_rollout_strategy and group_id is not None and group_id in self.groups:
+                        self.errored_rollouts_by_task[rollout_info.task] += self.rollouts_per_example
+                        await self.schedule_group(group_id=group_id)
+                    elif group_id is not None:
                         await self.drop_group(group_id)
                     continue
 
                 self.buffer.update(completed_rollouts)
                 accepted_rollouts = self.buffer.sample_rollouts(n=self.rollouts_per_example)
+                if len(accepted_rollouts) < self.rollouts_per_example:
+                    avg_reward = sum(float(rollout["reward"]) for rollout in completed_rollouts) / max(
+                        len(completed_rollouts), 1
+                    )
+                    if len(accepted_rollouts) == 0 and self.config.buffer.online_difficulty_filtering:
+                        self.logger.warning(
+                            f"Completed group {group_id} ({task}) produced no accepted rollouts. "
+                            f"online_difficulty_filtering filtered avg_reward={avg_reward:.4f}. "
+                            "Disable orchestrator.buffer.online_difficulty_filtering for cold-start or "
+                            "custom-search bring-up runs."
+                        )
+                        continue
+                    self.logger.warning(
+                        f"Completed group {group_id} ({task}) produced only {len(accepted_rollouts)}/"
+                        f"{self.rollouts_per_example} accepted rollout(s) (avg_reward={avg_reward:.4f})."
+                    )
 
                 batch_rollouts.extend(accepted_rollouts)
                 progress_increment = self.get_batch_progress_increment(accepted_rollouts)
@@ -499,6 +599,7 @@ class Scheduler:
             "time/wait_for_ckpt": self.wait_for_ckpt_time,
             "time/update_weights": self.update_weights_time,
             "scheduler/async_level": self.async_level,
+            "scheduler/inflight_groups": self.inflight_group_count,
             "scheduler/inflight_rollouts": self.inflight_rollout_count,
             "scheduler/inflight_samples": self.inflight_sample_count,
             "scheduler/cancelled_rollouts": self.cancelled_rollouts_count,

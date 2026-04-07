@@ -3,6 +3,7 @@ import asyncio
 from verifiers.serve import ZMQEnvServer
 
 from prime_rl.configs.env_server import EnvServerConfig
+from prime_rl.orchestrator.rollout_strategy import apply_verifiers_rollout_strategy_patch
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import get_log_dir
@@ -12,6 +13,7 @@ from prime_rl.utils.utils import clean_exit, get_env_ids_to_install, install_env
 
 @clean_exit
 def run_server(config: EnvServerConfig):
+    apply_verifiers_rollout_strategy_patch()
     setup_logger(config.log.level, json_logging=config.log.json_logging)
 
     # install environment if not already installed

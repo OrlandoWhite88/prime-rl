@@ -159,6 +159,38 @@ class SamplingConfig(BaseConfig):
     ] = {}
 
 
+class DefaultRolloutStrategyConfig(BaseModel):
+    """Config for the default rollout generation behavior."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["default"] = "default"
+
+
+class CustomRolloutStrategyConfig(BaseModel):
+    """Config for a custom group rollout strategy executed in the env worker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["custom"] = "custom"
+    import_path: Annotated[
+        str,
+        Field(
+            description="Import path to an async rollout strategy function (e.g. 'my_module.my_rollout_strategy')."
+        ),
+    ]
+    kwargs: Annotated[
+        dict[str, Any],
+        Field(default_factory=dict, description="Kwargs passed to the rollout strategy function."),
+    ]
+
+
+RolloutStrategyConfig: TypeAlias = Annotated[
+    DefaultRolloutStrategyConfig | CustomRolloutStrategyConfig,
+    Field(discriminator="type"),
+]
+
+
 class EvalSamplingConfig(BaseConfig):
     """Configures how tokens are sampled from the model for evaluation. Largely follows the vLLM sampling parameters."""
 
@@ -739,6 +771,9 @@ class OrchestratorConfig(BaseConfig):
     # The sampling configuration
     sampling: SamplingConfig = SamplingConfig()
 
+    # Optional custom rollout generation strategy
+    rollout_strategy: RolloutStrategyConfig = DefaultRolloutStrategyConfig()
+
     # The environment configuration
     env: list[EnvConfig] = [EnvConfig()]
 
@@ -966,6 +1001,19 @@ class OrchestratorConfig(BaseConfig):
         duplicates = [n for n in env_names if env_names.count(n) > 1]
         if duplicates:
             raise ValueError(f"Duplicate environment names: {set(duplicates)}. Each env must have a unique name.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_rollout_strategy(self):
+        if isinstance(self.rollout_strategy, DefaultRolloutStrategyConfig):
+            return self
+
+        external_envs = [env.resolved_name for env in self.env if env.address is not None]
+        if external_envs:
+            raise ValueError(
+                "Custom rollout strategies require locally spawned training env servers. "
+                f"Found external addresses for env(s): {', '.join(external_envs)}"
+            )
         return self
 
     @model_validator(mode="after")

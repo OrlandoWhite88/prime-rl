@@ -10,6 +10,17 @@ def setup_vllm_env(config: InferenceConfig):
     # spawn is more robust in vLLM nightlies and Qwen3-VL (fork can deadlock with multithreaded processes)
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
+    if config.use_deep_gemm:
+        os.environ["VLLM_USE_DEEP_GEMM"] = "1"
+        os.environ["VLLM_MOE_USE_DEEP_GEMM"] = "1"
+    else:
+        # vLLM defaults DeepGEMM on. Force it off unless explicitly requested,
+        # otherwise local installs with mismatched CUDA runtimes can fail during
+        # engine warmup before the server ever comes up.
+        os.environ["VLLM_USE_DEEP_GEMM"] = "0"
+        os.environ["VLLM_MOE_USE_DEEP_GEMM"] = "0"
+        os.environ.setdefault("VLLM_DEEP_GEMM_WARMUP", "skip")
+
     if config.enable_lora:
         os.environ["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
 

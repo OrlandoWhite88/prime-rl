@@ -1,0 +1,63 @@
+max_steps = 200
+seq_len = 16384
+max_async_level = 0
+
+[deployment]
+num_train_gpus = 1
+num_infer_gpus = 1
+
+[model]
+name = "Qwen/Qwen3-14B"
+
+[wandb]
+project = "hts-classification"
+name = "qwen3-14b-first-error-branch-v6-16k-no-notes-subtree"
+
+[trainer.optim]
+lr = 5e-6
+weight_decay = 0.0
+
+[trainer.loss]
+kl_tau = 0.00
+adv_tau = 1.0
+teacher_tau = 0.0
+ratio_type = "token"
+
+[trainer.model]
+name = "Qwen/Qwen3-14B"
+attn = "flash_attention_2"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.model.lora]
+rank = 32
+dropout = 0.0
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[orchestrator]
+batch_size = 12
+rollouts_per_example = 3
+oversampling_factor = 1.0
+strict_async_level = true
+use_token_client = false
+
+[orchestrator.sampling]
+max_tokens = 256
+temperature = 0.40
+
+[orchestrator.rollout_strategy]
+type = "custom"
+import_path = "prime_rl.orchestrator.strategies.hts_search:run_hts_search"
+kwargs = { policy = "first_error_branch", branch_factor = 5, branch_temperature = 0.60, branch_sampling_overrides = { max_tokens = 96 }, max_branch_rounds = 8, enforce_distinct_children = true, force_gold_branch = true }
+
+[[orchestrator.env]]
+id = "hts-classification-primerl-local"
+args = { chapter = "", max_turns = 14, max_questions = 5, max_desc_chars = 2000, reward_profile = "distance_backup", prefix_weight = 0.15, exact_weight = 0.60, tree_weight = 0.25, tree_distance_tau = 5.0, disable_notes_injection = true, disable_subtree_injection = true }
+
+[orchestrator.buffer]
+online_difficulty_filtering = false
+
+[inference.model]
+tool_call_parser = "hermes"
+max_model_len = 40960

@@ -1,0 +1,60 @@
+max_steps = 310
+seq_len = 12288
+
+[deployment]
+num_train_gpus = 1
+num_infer_gpus = 1
+
+[model]
+name = "Qwen/Qwen3-14B"
+
+[wandb]
+project = "hts-classification"
+name = "qwen3-14b-agent-beam"
+
+[trainer.optim]
+lr = 5e-6
+weight_decay = 0.0
+
+[trainer.loss]
+kl_tau = 0.00
+adv_tau = 1.0
+teacher_tau = 0.0
+ratio_type = "token"
+
+[trainer.model]
+name = "Qwen/Qwen3-14B"
+attn = "flash_attention_2"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.model.lora]
+rank = 32
+dropout = 0.0
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[orchestrator]
+batch_size = 3
+rollouts_per_example = 3
+oversampling_factor = 1.0
+
+[orchestrator.sampling]
+max_tokens = 400
+temperature = 0.7
+
+[orchestrator.rollout_strategy]
+type = "custom"
+import_path = "prime_rl.orchestrator.strategies.hts_search:run_hts_search"
+kwargs = { policy = "agent_beam", beam_width = 3, branch_factor = 3, branch_temperature = 1.0, judge_temperature = 0.0, max_branch_rounds = 3, enforce_distinct_children = true }
+
+[[orchestrator.env]]
+id = "hts-classification-primerl-local"
+args = { chapter = "", max_turns = 10, max_questions = 5, max_desc_chars = 2000 }
+
+[orchestrator.buffer]
+online_difficulty_filtering = false
+
+[inference.model]
+tool_call_parser = "hermes"
+max_model_len = 40960
